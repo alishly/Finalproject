@@ -50,13 +50,6 @@ Finalproject/
 │
 ├── data/
 │
-├── tests/
-│   ├── test_cities.py
-│   ├── test_weather.py
-│   ├── test_news.py
-│   ├── test_photos.py
-│   └── test_all.py
-│
 ├── main.py
 ├── interface.py
 ├── cities.py
