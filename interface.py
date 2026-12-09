@@ -353,7 +353,7 @@ def create_interface() -> None:
 
     subtitle_label = ctk.CTkLabel(
         header,
-        text="ПОГОДА  ФОТОГРАФИИ И НОВОСТИ",
+        text="ПОГОДА ФОТОГРАФИИ И НОВОСТИ",
         font=("Arial", 11, "bold"),
         text_color=SECONDARY_TEXT
     )
