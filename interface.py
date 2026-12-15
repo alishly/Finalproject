@@ -320,7 +320,7 @@ def show_city() -> None:
 
 def create_interface() -> None:
     """
-    Создаёт главное окно приложения CityPulse.
+    Создаёт главное окно приложения.
 
     :return: None
     :rtype: None
