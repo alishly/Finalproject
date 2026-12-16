@@ -1,7 +1,10 @@
-import customtkinter as ctk
-import threading
 
-from PIL import Image
+import customtkinter as ctk
+import tkinter as tk
+import threading
+import queue
+
+from PIL import Image, ImageTk
 
 from cities import get_city_names, get_city_by_name
 from api.weather import get_weather
@@ -40,16 +43,15 @@ status_label = None
 city_photo = None
 pending_tasks = 0
 
+# Очередь для передачи результатов в главный поток
+result_queue = queue.Queue()
+
 
 def load_weather(latitude: float, longitude: float) -> None:
     """
     Загружает погодные данные в отдельном потоке.
-
-    :param latitude: Географическая широта города.
-    :param longitude: Географическая долгота города.
-    :return: None
-    :rtype: None
     """
+
     try:
         weather = get_weather(latitude, longitude)
 
@@ -67,17 +69,14 @@ def load_weather(latitude: float, longitude: float) -> None:
     except (RuntimeError, KeyError) as error:
         result = f"Не удалось загрузить погоду:\n{error}"
 
-    window.after(0, update_weather, result)
+    result_queue.put(("weather", result))
 
 
 def update_weather(result: str) -> None:
     """
     Отображает полученные погодные данные.
-
-    :param result: Текст с погодой или ошибкой.
-    :return: None
-    :rtype: None
     """
+
     weather_label.configure(text=result)
     finish_task()
 
@@ -85,11 +84,8 @@ def update_weather(result: str) -> None:
 def load_photo(city_name: str) -> None:
     """
     Ищет и скачивает фотографию выбранного города.
-
-    :param city_name: Название города.
-    :return: None
-    :rtype: None
     """
+
     try:
         xml_data = search_city_photos(city_name)
         photo_links = extract_photo_links(xml_data)
@@ -102,6 +98,7 @@ def load_photo(city_name: str) -> None:
 
         # Пробуем ссылки по очереди
         for index, photo_url in enumerate(photo_links):
+
             try:
                 file_name = (
                     city_name.replace(" ", "_")
@@ -113,6 +110,7 @@ def load_photo(city_name: str) -> None:
                     file_name
                 )
 
+                # Проверяем, что файл является изображением
                 with Image.open(candidate_path) as image:
                     image.verify()
 
@@ -132,49 +130,62 @@ def load_photo(city_name: str) -> None:
     except (RuntimeError, ValueError, OSError) as error:
         result = (False, str(error))
 
-    window.after(0, update_photo, result)
+    result_queue.put(("photo", result))
 
 
 def update_photo(result: tuple[bool, str]) -> None:
     """
     Показывает загруженную фотографию.
-
-    :param result: Результат загрузки фотографии.
-    :return: None
-    :rtype: None
+    Выполняется только в главном потоке.
     """
+
     global city_photo
 
     success, value = result
 
     if success:
+
         try:
             with Image.open(value) as source_image:
-                image = source_image.copy()
+                image = source_image.convert("RGB")
 
             image.thumbnail((480, 280))
 
-            city_photo = ctk.CTkImage(
-                light_image=image,
-                dark_image=image,
-                size=(480, 280)
+            # Создаём изображение для обычного tkinter.Label
+            new_photo = ImageTk.PhotoImage(
+                image,
+                master=window
             )
 
+            # Сохраняем ссылку на изображение
+            city_photo = new_photo
+
             photo_label.configure(
-                image=city_photo,
+                image=new_photo,
                 text=""
             )
 
-        except OSError as error:
+            photo_label.image = new_photo
+
+        except (OSError, ValueError) as error:
+
             photo_label.configure(
-                image=None,
+                image="",
                 text=f"Ошибка открытия фотографии:\n{error}"
             )
+
+            photo_label.image = None
+            city_photo = None
+
     else:
+
         photo_label.configure(
-            image=None,
+            image="",
             text=f"Фотография недоступна:\n{value}"
         )
+
+        photo_label.image = None
+        city_photo = None
 
     finish_task()
 
@@ -182,20 +193,19 @@ def update_photo(result: tuple[bool, str]) -> None:
 def load_news(city_name: str) -> None:
     """
     Загружает новости выбранного города.
-
-    :param city_name: Название города.
-    :return: None
-    :rtype: None
     """
+
     try:
         articles = get_city_news(city_name)
 
         if not articles:
             result = "По этому городу новостей пока нет."
+
         else:
             result = ""
 
             for index, article in enumerate(articles, start=1):
+
                 result += (
                     f"{index}. {article['title']}\n\n"
                     f"{article['description']}\n\n"
@@ -208,17 +218,14 @@ def load_news(city_name: str) -> None:
     except (RuntimeError, ValueError, KeyError) as error:
         result = f"Не удалось загрузить новости:\n{error}"
 
-    window.after(0, update_news, result)
+    result_queue.put(("news", result))
 
 
 def update_news(result: str) -> None:
     """
     Отображает полученные новости.
-
-    :param result: Текст с новостями.
-    :return: None
-    :rtype: None
     """
+
     news_textbox.configure(state="normal")
     news_textbox.delete("1.0", "end")
     news_textbox.insert("1.0", result)
@@ -227,22 +234,50 @@ def update_news(result: str) -> None:
     finish_task()
 
 
+def process_results() -> None:
+    """
+    Проверяет очередь и передаёт результаты
+    соответствующим функциям обновления интерфейса.
+    Выполняется в главном потоке.
+    """
+
+    while True:
+
+        try:
+            task_type, result = result_queue.get_nowait()
+
+        except queue.Empty:
+            break
+
+        if task_type == "weather":
+            update_weather(result)
+
+        elif task_type == "photo":
+            update_photo(result)
+
+        elif task_type == "news":
+            update_news(result)
+
+    # Повторная проверка очереди через 100 миллисекунд
+    window.after(100, process_results)
+
+
 def finish_task() -> None:
     """
     Учитывает завершение фоновой задачи.
-
-    :return: None
-    :rtype: None
     """
+
     global pending_tasks
 
     pending_tasks -= 1
 
     if pending_tasks == 0:
+
         show_button.configure(
             state="normal",
             text="Обновить"
         )
+
         status_label.configure(
             text="Данные обновлены",
             text_color="#65C98B"
@@ -252,20 +287,20 @@ def finish_task() -> None:
 def show_city() -> None:
     """
     Запускает загрузку информации о выбранном городе.
-
-    :return: None
-    :rtype: None
     """
+
     global pending_tasks, city_photo
 
     city_name = city_menu.get()
     city_info = get_city_by_name(city_name)
 
     if city_info is None:
+
         status_label.configure(
             text="Город не найден",
             text_color="#F07878"
         )
+
         return
 
     show_button.configure(
@@ -279,15 +314,22 @@ def show_city() -> None:
     )
 
     pending_tasks = 3
-    city_photo = None
 
-    weather_label.configure(text="Загружаем погоду...")
+    # Очищаем погоду
+    weather_label.configure(
+        text="Загружаем погоду..."
+    )
 
+    # Очищаем фотографию
     photo_label.configure(
-        image=None,
+        image="",
         text="Загружаем фотографию..."
     )
 
+    photo_label.image = None
+    city_photo = None
+
+    # Очищаем новости
     news_textbox.configure(state="normal")
     news_textbox.delete("1.0", "end")
     news_textbox.insert("1.0", "Загружаем новости...")
@@ -321,16 +363,15 @@ def show_city() -> None:
 def create_interface() -> None:
     """
     Создаёт главное окно приложения.
-
-    :return: None
-    :rtype: None
     """
+
     global window, city_menu, show_button
     global weather_label, photo_label
     global news_textbox, status_label
 
     # Главное окно
     window = ctk.CTk()
+
     window.title("Города мира")
     window.geometry("1050x850")
     window.minsize(850, 700)
@@ -341,7 +382,12 @@ def create_interface() -> None:
         window,
         fg_color="transparent"
     )
-    header.pack(fill="x", padx=30, pady=(20, 10))
+
+    header.pack(
+        fill="x",
+        padx=30,
+        pady=(20, 10)
+    )
 
     title_label = ctk.CTkLabel(
         header,
@@ -349,6 +395,7 @@ def create_interface() -> None:
         font=("Arial", 34, "bold"),
         text_color=TEXT_COLOR
     )
+
     title_label.pack(side="left")
 
     subtitle_label = ctk.CTkLabel(
@@ -357,7 +404,11 @@ def create_interface() -> None:
         font=("Arial", 11, "bold"),
         text_color=SECONDARY_TEXT
     )
-    subtitle_label.pack(side="right", pady=15)
+
+    subtitle_label.pack(
+        side="right",
+        pady=15
+    )
 
     # Панель выбора города
     control_frame = ctk.CTkFrame(
@@ -365,6 +416,7 @@ def create_interface() -> None:
         fg_color=CARD_COLOR,
         corner_radius=15
     )
+
     control_frame.pack(
         fill="x",
         padx=30,
@@ -379,6 +431,7 @@ def create_interface() -> None:
         font=("Arial", 14),
         corner_radius=10
     )
+
     city_menu.pack(
         side="left",
         padx=15,
@@ -394,6 +447,7 @@ def create_interface() -> None:
         corner_radius=10,
         font=("Arial", 14, "bold")
     )
+
     show_button.pack(
         side="left",
         padx=5,
@@ -406,6 +460,7 @@ def create_interface() -> None:
         text_color=SECONDARY_TEXT,
         font=("Arial", 12)
     )
+
     status_label.pack(
         side="right",
         padx=20
@@ -416,6 +471,7 @@ def create_interface() -> None:
         window,
         fg_color="transparent"
     )
+
     main_frame.pack(
         fill="both",
         expand=True,
@@ -433,6 +489,7 @@ def create_interface() -> None:
         fg_color=CARD_COLOR,
         corner_radius=18
     )
+
     weather_card.grid(
         row=0,
         column=0,
@@ -447,6 +504,7 @@ def create_interface() -> None:
         font=("Arial", 15, "bold"),
         text_color=SECONDARY_TEXT
     )
+
     weather_heading.pack(
         anchor="w",
         padx=20,
@@ -461,6 +519,7 @@ def create_interface() -> None:
         justify="left",
         anchor="w"
     )
+
     weather_label.pack(
         anchor="w",
         padx=20,
@@ -473,6 +532,7 @@ def create_interface() -> None:
         fg_color=CARD_COLOR,
         corner_radius=18
     )
+
     photo_card.grid(
         row=0,
         column=1,
@@ -487,18 +547,22 @@ def create_interface() -> None:
         font=("Arial", 15, "bold"),
         text_color=SECONDARY_TEXT
     )
+
     photo_heading.pack(
         anchor="w",
         padx=20,
         pady=(20, 10)
     )
 
-    photo_label = ctk.CTkLabel(
+
+    photo_label = tk.Label(
         photo_card,
         text="Здесь появится фотография города",
         font=("Arial", 14),
-        text_color=SECONDARY_TEXT
+        fg=SECONDARY_TEXT,
+        bg=CARD_COLOR
     )
+
     photo_label.pack(
         fill="both",
         expand=True,
@@ -512,6 +576,7 @@ def create_interface() -> None:
         fg_color=CARD_COLOR,
         corner_radius=18
     )
+
     news_card.grid(
         row=1,
         column=0,
@@ -526,13 +591,14 @@ def create_interface() -> None:
         font=("Arial", 16, "bold"),
         text_color=SECONDARY_TEXT
     )
+
     news_heading.pack(
         anchor="w",
         padx=20,
         pady=(15, 5)
     )
 
-    # Увеличенный шрифт новостей
+    # Поле новостей
     news_textbox = ctk.CTkTextbox(
         news_card,
         font=("Arial", 16),
@@ -541,6 +607,7 @@ def create_interface() -> None:
         corner_radius=12,
         border_width=0
     )
+
     news_textbox.pack(
         fill="both",
         expand=True,
@@ -552,6 +619,7 @@ def create_interface() -> None:
         "1.0",
         "Здесь появятся последние новости выбранного города."
     )
+
     news_textbox.configure(state="disabled")
 
     # Нижняя подпись
@@ -561,10 +629,11 @@ def create_interface() -> None:
         font=("Arial", 11),
         text_color=SECONDARY_TEXT
     )
+
     footer_label.pack(pady=10)
+
+
+    window.after(100, process_results)
 
     # Запускаем главное окно
     window.mainloop()
-
-
-
